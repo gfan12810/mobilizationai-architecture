@@ -1,0 +1,220 @@
+%%{ init: { "theme": "base", "themeVariables": { "fontSize": "14px" } } }%%
+flowchart TB
+
+%% ============================================
+%% USERS & ENTRY POINT
+%% ============================================
+users["Fundraising Staff\n(33+ users)"]
+teams["Microsoft Teams"]
+
+%% ============================================
+%% AZURE BOT SERVICE
+%% ============================================
+subgraph botsvc["Azure Bot Service"]
+    routing["Message Routing"]
+    subgraph oauthvault["OAuth Token Vault"]
+        sfconn["SalesforceOAuth\nConnection"]
+        graphconn["GraphOAuth\nConnection"]
+    end
+end
+
+%% ============================================
+%% AZURE CONTAINER APPS — THE CORE
+%% ============================================
+subgraph aca["Azure Container Apps"]
+
+    subgraph server["aiohttp Server :3978"]
+        health["/health"]
+        messages["/api/messages"]
+    end
+
+    subgraph bot["MobilizationBot"]
+        handler["Activity Handler"]
+        subgraph auth["Auth Layer"]
+            sfauth["Salesforce OAuth"]
+            graphauth["Graph OAuth\n+ SSO Exchange"]
+        end
+        subgraph statemgr["State Manager"]
+            convstate["ConversationState\n(Agent Session)"]
+            userstate["UserState\n(Memory Book)"]
+        end
+        preflight["Pre-flight\nToken Validation"]
+        recovery["Auth Error\nRecovery Loop"]
+    end
+
+    subgraph agent["MAF Agent — Globie"]
+        prompt["System Prompt\n(197 lines + corrections\n+ memory index)"]
+
+        subgraph skills["Skills Provider"]
+            sk1["Donor\nResearch"]
+            sk2["Mobilization\nAssistant"]
+            sk3["Campaign\nBuilder"]
+            sk4["At-Risk\nAnalysis"]
+        end
+
+        subgraph toolreg["Tool Registry (30+)"]
+            sftools{{"Salesforce Tools\n(13 tools)"}}
+            outlooktools{{"Outlook Tools\n(6 tools)"}}
+            pdftool{{"PDF + SharePoint"}}
+            memtools{{"Memory Tools\n(5 tools)"}}
+            flagtool{{"Self-Flag"}}
+        end
+
+        subgraph guardrails["Guardrails"]
+            ratelimit["SOQL: 15 queries/turn"]
+            sanitizer["Block bulk extract,\nsensitive fields,\nmissing WHERE"]
+            authdetect["Catch 401/403\nflag for recovery"]
+        end
+    end
+
+    subgraph telemetry["Telemetry Pipeline"]
+        recorder["TurnRecorder\n(per-turn)"]
+        capbuffer["CaptureBuffer\n(async flush)"]
+    end
+
+    subgraph selfimprove["Self-Improvement Engine"]
+        corrections["Correction Digest"]
+        analytics["Pilot Analytics"]
+        autoengine["Auto-Improve\nEngine (L2)"]
+    end
+end
+
+%% ============================================
+%% AZURE AI FOUNDRY
+%% ============================================
+subgraph foundry["Azure AI Foundry"]
+    claude["Claude Sonnet 4.6"]
+    zeroret["Zero Retention\nEnforced"]
+end
+
+%% ============================================
+%% SALESFORCE
+%% ============================================
+subgraph sf["Salesforce NPSP"]
+    contacts["Contacts"]
+    opps["Opportunities"]
+    campaigns["Campaigns"]
+    tasks["Activities / Tasks"]
+    ds["DonorSearch\nWealth Data"]
+end
+
+%% ============================================
+%% MICROSOFT 365
+%% ============================================
+subgraph m365["Microsoft 365"]
+    outlook["Outlook\n(Email, Calendar, Tasks)"]
+    sharepoint["SharePoint\n(PDF Storage)"]
+end
+
+%% ============================================
+%% AZURE STORAGE & INFRA
+%% ============================================
+subgraph blobstore["Azure Blob Storage"]
+    botstate[("bot-state\n(Conv + User)")]
+    capjsonl[("capture-jsonl\n(Telemetry)")]
+    corblob[("corrections\n(pending/active)")]
+    skillsblob[("skills-tenant\n(Externalized MD)")]
+end
+
+keyvault["Key Vault\nBOT_APP_PASSWORD"]
+acr["ACR\niriscmsacr.azurecr.io"]
+appinsights["App Insights\n(OpenTelemetry)"]
+
+%% ============================================
+%% CONNECTIONS — User Flow (main path)
+%% ============================================
+users -->|"Chat message"| teams
+teams -->|"Teams Protocol"| routing
+routing -->|"JWT-signed HTTPS"| messages
+
+%% ============================================
+%% CONNECTIONS — Internal Flow
+%% ============================================
+messages --> handler
+handler -->|"Validate SF token"| preflight
+handler -->|"Acquire tokens"| auth
+sfauth -->|"Get/refresh"| sfconn
+graphauth -->|"Get/refresh"| graphconn
+handler --> statemgr
+handler ==>|"create_agent()\nper turn"| agent
+
+%% ============================================
+%% CONNECTIONS — Agent to LLM
+%% ============================================
+agent ==>|"FoundryChatClient\n(DefaultAzureCredential)"| claude
+
+%% ============================================
+%% CONNECTIONS — Tools to External Services
+%% ============================================
+sftools -->|"Per-user OAuth\n(session_id)"| sf
+outlooktools -->|"Per-user delegated\nGraph token"| outlook
+pdftool -->|"Bot MI\n(app-only token)"| sharepoint
+
+%% ============================================
+%% CONNECTIONS — Storage
+%% ============================================
+statemgr ---|"Read/write\n(MI + ETag)"| botstate
+capbuffer -.->|"Async flush\n(30s / 20 records)"| capjsonl
+corrections -.->|"Load active"| corblob
+
+%% ============================================
+%% CONNECTIONS — Telemetry
+%% ============================================
+agent -.->|"Log tool calls,\nresults, signals"| recorder
+recorder -.-> capbuffer
+
+%% ============================================
+%% CONNECTIONS — Infrastructure
+%% ============================================
+aca -.->|"BOT_APP_PASSWORD\n(MI RBAC)"| keyvault
+acr -.->|"Image pull\n(AcrPull)"| aca
+aca -.->|"OpenTelemetry"| appinsights
+
+%% ============================================
+%% CONNECTIONS — Response back
+%% ============================================
+handler ==>|"continue_conversation()\n(async proactive msg)"| routing
+routing -->|"Post response"| teams
+
+%% ============================================
+%% CONNECTIONS — Self-improvement loop
+%% ============================================
+capjsonl -.->|"Analyze turns"| analytics
+capjsonl -.->|"Detect patterns"| corrections
+autoengine -.->|"Generate suggested\ncorrections (L2)"| corblob
+
+%% ============================================
+%% STYLES
+%% ============================================
+classDef userStyle fill:#E3F2FD,stroke:#1565C0,stroke-width:2px,color:#0D47A1
+classDef teamsStyle fill:#E8EAF6,stroke:#283593,stroke-width:2px,color:#1A237E
+classDef azureStyle fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px,color:#1B5E20
+classDef botStyle fill:#BBDEFB,stroke:#1565C0,stroke-width:2px,color:#0D47A1
+classDef agentStyle fill:#E1BEE7,stroke:#6A1B9A,stroke-width:2px,color:#4A148C
+classDef aiStyle fill:#F3E5F5,stroke:#6A1B9A,stroke-width:2px,color:#4A148C
+classDef saasStyle fill:#FFF3E0,stroke:#E65100,stroke-width:2px,color:#BF360C
+classDef storageStyle fill:#E0F2F1,stroke:#00695C,stroke-width:2px,color:#004D40
+classDef skillStyle fill:#FFFDE7,stroke:#F9A825,stroke-width:2px,color:#F57F17
+classDef toolStyle fill:#F1F8E9,stroke:#558B2F,stroke-width:2px,color:#33691E
+classDef guardStyle fill:#ECEFF1,stroke:#37474F,stroke-width:2px,color:#263238
+classDef telStyle fill:#FCE4EC,stroke:#C62828,stroke-width:2px,color:#B71C1C
+classDef kvStyle fill:#FFEBEE,stroke:#C62828,stroke-width:2px,color:#B71C1C
+classDef improveStyle fill:#F3E5F5,stroke:#6A1B9A,stroke-width:2px,color:#4A148C
+
+class users userStyle
+class teams teamsStyle
+class routing,oauthvault,sfconn,graphconn azureStyle
+class messages,health,handler,preflight,recovery guardStyle
+class sfauth,graphauth,convstate,userstate botStyle
+class prompt,agent agentStyle
+class sk1,sk2,sk3,sk4 skillStyle
+class sftools,outlooktools,pdftool,memtools,flagtool toolStyle
+class ratelimit,sanitizer,authdetect guardStyle
+class claude,zeroret aiStyle
+class contacts,opps,campaigns,tasks,ds saasStyle
+class outlook,sharepoint teamsStyle
+class botstate,capjsonl,corblob,skillsblob storageStyle
+class keyvault kvStyle
+class acr,appinsights azureStyle
+class recorder,capbuffer telStyle
+class corrections,analytics,autoengine improveStyle
